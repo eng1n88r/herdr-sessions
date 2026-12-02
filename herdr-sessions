@@ -12,14 +12,28 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 REPO = "eng1n88r/herdr-sessions"
-HERDR = os.path.expanduser("~/.local/bin/herdr")
+
+
+def find_herdr():
+    """$HERDR, then PATH, then the usual install spots (a systemd/launchd PATH is minimal)."""
+    env = os.environ.get("HERDR")
+    if env:
+        return env
+    spots = ["~/.local/bin/herdr", "~/.cargo/bin/herdr", "/usr/bin/herdr", "/usr/local/bin/herdr", "/opt/homebrew/bin/herdr"]
+    return shutil.which("herdr") or next(
+        (p for p in map(os.path.expanduser, spots) if os.access(p, os.X_OK)), None)
+
+
+HERDR = find_herdr()
 MANIFEST = os.path.expanduser("~/.config/herdr/claude-sessions.json")
+PREVIOUS = os.path.expanduser("~/.config/herdr/claude-sessions.prev.json")
 REGISTRY = os.path.expanduser("~/.claude/sessions")
 DROP_ARGS = {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--reply-on-resume"}
 DROP_WITH_VALUE = {"--resume", "-r", "--session-id"}
@@ -96,6 +110,10 @@ def pane_session(pane, sessions):
     return None, []
 
 
+def session_ids(manifest):
+    return {p["session_id"] for w in manifest["workspaces"] for t in w["tabs"] for p in t["panes"] if p.get("session_id")}
+
+
 def snapshot(args):
     sessions = registry()
     manifest = {"saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "workspaces": []}
@@ -111,25 +129,44 @@ def snapshot(args):
                 tab["panes"].append(pane)
             entry["tabs"].append(tab)
         manifest["workspaces"].append(entry)
+    try:
+        with open(MANIFEST) as f:
+            old = json.load(f)
+        lost = session_ids(old) - session_ids(manifest)
+    except (OSError, ValueError, KeyError, TypeError):
+        lost = set()
+    if lost and not session_ids(manifest) and not args.force:
+        # Herdr just came back up (reboot, update) and nothing is restored yet:
+        # an empty layout must not wipe the sessions `restore` is about to need.
+        msg = "no Claude sessions are running but the manifest holds %d; kept it (run `restore`, or `snapshot --force`)" % len(lost)
+        if args.quiet:
+            print(msg)
+            return
+        sys.exit(msg)
     os.makedirs(os.path.dirname(MANIFEST), exist_ok=True)
-    with open(MANIFEST, "w") as f:
+    if lost:
+        os.replace(MANIFEST, PREVIOUS)  # sessions are dropping out: keep the last manifest that had them
+    tmp = MANIFEST + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(manifest, f, indent=2)
+    os.replace(tmp, MANIFEST)
     if not args.quiet:
         show(args)
         print("\nsaved %s" % MANIFEST)
 
 
-def load_manifest():
+def load_manifest(args=None):
+    path = PREVIOUS if getattr(args, "previous", False) else MANIFEST
     try:
-        with open(MANIFEST) as f:
-            return json.load(f)
+        with open(path) as f:
+            return path, json.load(f)
     except OSError:
-        sys.exit("no manifest at %s; run `herdr-sessions snapshot` first" % MANIFEST)
+        sys.exit("no manifest at %s; run `herdr-sessions snapshot` first" % path)
 
 
 def show(args):
-    m = load_manifest()
-    print("manifest %s (saved %s)" % (MANIFEST, m["saved_at"]))
+    path, m = load_manifest(args)
+    print("manifest %s (saved %s)" % (path, m["saved_at"]))
     for w in m["workspaces"]:
         print("%s%s" % (w["label"], "  *" if w.get("focused") else ""))
         for ti, t in enumerate(w["tabs"], 1):
@@ -155,7 +192,7 @@ def find_id(result, key):
 
 
 def restore(args):
-    m = load_manifest()
+    _, m = load_manifest(args)
     if not server_running():
         sys.exit("Herdr is not running: open it first (`herdr`), then rerun restore")
     dry = args.dry_run
@@ -255,11 +292,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", "-V", action="version", version="herdr-sessions %s" % VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("snapshot"); s.add_argument("--quiet", action="store_true"); s.set_defaults(fn=snapshot)
-    sub.add_parser("show").set_defaults(fn=show)
+    prev = "use the manifest kept from before sessions last dropped out (%s)" % PREVIOUS
+    s = sub.add_parser("snapshot"); s.set_defaults(fn=snapshot)
+    s.add_argument("--quiet", action="store_true")
+    s.add_argument("--force", action="store_true", help="save even if that drops every saved Claude session")
+    sh = sub.add_parser("show"); sh.add_argument("--previous", action="store_true", help=prev); sh.set_defaults(fn=show)
     r = sub.add_parser("restore"); r.add_argument("--dry-run", action="store_true"); r.set_defaults(fn=restore)
+    r.add_argument("--previous", action="store_true", help=prev)
     sub.add_parser("update").set_defaults(fn=update)
     args = ap.parse_args()
+    if HERDR is None and args.cmd in ("snapshot", "restore"):
+        sys.exit("herdr not found on PATH; install it or set HERDR=/path/to/herdr")
     args.fn(args)
 
 
