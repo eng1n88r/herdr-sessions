@@ -23,6 +23,7 @@ uninstall:
 check:
 	python3 -c 'import ast, sys; ast.parse(open("herdr-sessions").read(), "herdr-sessions")'
 	python3 herdr-sessions --version
+	python3 -m unittest discover -s tests -v
 	bash -n install.sh
 	@if command -v shellcheck >/dev/null 2>&1; then shellcheck install.sh; else echo "shellcheck not found, skipped"; fi
 

@@ -38,7 +38,8 @@ Compares the running version against the latest GitHub release and, if newer, re
 
 ```sh
 herdr-sessions snapshot            # save the live layout now
-herdr-sessions show                # print the saved manifest
+herdr-sessions show                # print the saved manifest (model, size, last prompt)
+herdr-sessions show --json         # print the raw manifest JSON
 herdr-sessions restore --dry-run   # preview what restore would do
 herdr-sessions restore             # recreate workspaces/tabs/panes and resume every session
 ```

@@ -2,13 +2,14 @@
 """Save and restore the Claude Code sessions running in Herdr workspaces.
 
   herdr-sessions snapshot            write ~/.config/herdr/claude-sessions.json from the live layout
-  herdr-sessions show                print the saved manifest as a table
+  herdr-sessions show [--json]       print the saved manifest as a table (or raw JSON)
   herdr-sessions restore [--dry-run] recreate missing workspaces/tabs/panes and resume every Claude session
   herdr-sessions update              install the latest release if it is newer
 
 Run `snapshot` before a reboot or a Herdr update, `restore` after Herdr is open again.
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 REPO = "eng1n88r/herdr-sessions"
 
 
@@ -35,8 +36,10 @@ HERDR = find_herdr()
 MANIFEST = os.path.expanduser("~/.config/herdr/claude-sessions.json")
 PREVIOUS = os.path.expanduser("~/.config/herdr/claude-sessions.prev.json")
 REGISTRY = os.path.expanduser("~/.claude/sessions")
+PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
 DROP_ARGS = {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--reply-on-resume"}
 DROP_WITH_VALUE = {"--resume", "-r", "--session-id"}
+ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|.)")
 
 
 def herdr(*args, check=True):
@@ -65,9 +68,23 @@ def live_layout():
     return workspaces
 
 
+def tab_rects(tab):
+    """Fetch pane rectangles for multi-pane tabs so restore can match and recreate layout."""
+    panes = tab.get("panes") or []
+    if len(panes) <= 1:
+        return {}
+    res = herdr("pane", "layout", "--pane", panes[0]["pane_id"], check=False)
+    if not isinstance(res, dict):
+        return {}
+    layout = res.get("layout") or {}
+    return {p["pane_id"]: p["rect"] for p in layout.get("panes", []) if "pane_id" in p and "rect" in p}
+
+
 def registry():
     """pid -> Claude session record, from ~/.claude/sessions/<pid>.json."""
     found = {}
+    if not os.path.isdir(REGISTRY):
+        return found
     for name in os.listdir(REGISTRY):
         if not name.endswith(".json"):
             continue
@@ -82,15 +99,17 @@ def registry():
 
 
 def claude_args(argv):
+    """Filter out session-identity flags so --resume can be appended cleanly."""
     out, skip = [], False
     for a in argv[1:]:
         if skip:
             skip = False
             continue
+        flag = a.split("=", 1)[0]
         if a in DROP_WITH_VALUE:
             skip = True
             continue
-        if a in DROP_ARGS:
+        if flag in DROP_ARGS:
             continue
         out.append(a)
     return out
@@ -104,14 +123,144 @@ def pane_session(pane, sessions):
             return rec, claude_args(proc.get("argv") or [])
     if pane.get("agent") == "claude":
         title = pane.get("terminal_title_stripped")
+        cwds = {pane.get("cwd"), pane.get("foreground_cwd")} - {None}
         for rec in sessions.values():
-            if rec.get("kind") == "interactive" and rec.get("cwd") == pane["cwd"] and rec.get("name") == title:
-                return rec, ["--dangerously-skip-permissions"]
+            if rec.get("kind") == "interactive" and rec.get("cwd") in cwds and rec.get("name") == title:
+                return rec, []
     return None, []
+
+
+def live_session_ids(workspaces, sessions):
+    """Collect Claude session IDs currently active in live Herdr panes."""
+    if not sessions:
+        return set()
+    active = set()
+    for w in workspaces:
+        for t in w["tabs"]:
+            for p in t["panes"]:
+                rec, _ = pane_session(p, sessions)
+                if rec and rec.get("sessionId"):
+                    active.add(rec["sessionId"])
+    return active
+
+
+def find_transcript(session_id, cwd):
+    """Locate a Claude Code session transcript without scanning the projects tree when possible."""
+    if not session_id:
+        return None
+    if cwd:
+        encoded = re.sub(r"[^a-zA-Z0-9-]", "-", cwd)
+        direct = os.path.join(PROJECTS_DIR, encoded, session_id + ".jsonl")
+        if os.path.isfile(direct):
+            return direct
+    matches = glob.glob(os.path.join(PROJECTS_DIR, "*", session_id + ".jsonl"))
+    return matches[0] if matches else None
+
+
+def sanitize_terminal_text(text):
+    """Strip ANSI/OSC escape sequences and control characters before terminal display."""
+    text = ANSI_RE.sub("", text)
+    text = "".join(ch for ch in text if ord(ch) >= 32 and not (127 <= ord(ch) <= 159))
+    return " ".join(text.split())
+
+
+SKIP_PROMPT_PREFIXES = (
+    "<command-",
+    "<local-command",
+    "<cross-session-message",
+    "<task-notification",
+    "<teammate-message",
+    "<system-",
+    "Base directory for this skill:",
+)
+
+
+def extract_user_text(msg):
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        parts = [x.get("text", "") for x in content if isinstance(x, dict) and x.get("type") == "text"]
+        text = " ".join(p for p in parts if p and not p.startswith("<ide_") and not p.startswith("<system"))
+    else:
+        return ""
+    text = sanitize_terminal_text(text)
+    if not text or text.startswith(SKIP_PROMPT_PREFIXES):
+        return ""
+    return text[:100]
+
+
+def session_metadata(session_id, cwd):
+    """Read transcript size, latest model, and latest user prompt backwards from EOF."""
+    path = find_transcript(session_id, cwd)
+    if not path:
+        return {}
+    meta = {}
+    chunk_size = 65536
+    try:
+        size = os.path.getsize(path)
+        meta["transcript_bytes"] = size
+        pos = size
+        carry = b""
+        with open(path, "rb") as f:
+            while pos > 0 and ("model" not in meta or "last_prompt" not in meta):
+                start = max(0, pos - chunk_size)
+                f.seek(start)
+                buf = f.read(pos - start) + carry
+                if start > 0:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        carry = buf
+                        pos = start
+                        continue
+                    carry = buf[:nl]
+                    part = buf[nl + 1:]
+                else:
+                    carry = b""
+                    part = buf
+                pos = start
+                for line in reversed(part.decode("utf-8", errors="replace").splitlines()):
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    rtype = rec.get("type")
+                    if rtype == "assistant" and "model" not in meta:
+                        model = (rec.get("message") or {}).get("model")
+                        if model and model != "<synthetic>":
+                            meta["model"] = model
+                    elif rtype == "user" and not rec.get("isMeta") and "last_prompt" not in meta:
+                        prompt = extract_user_text(rec.get("message") or {})
+                        if prompt:
+                            meta["last_prompt"] = prompt
+                    if "model" in meta and "last_prompt" in meta:
+                        break
+    except OSError:
+        return meta
+    return meta
 
 
 def session_ids(manifest):
     return {p["session_id"] for w in manifest["workspaces"] for t in w["tabs"] for p in t["panes"] if p.get("session_id")}
+
+
+def write_private_json(path, data):
+    """Write JSON atomically with 0600 permissions (manifests hold prompt snippets)."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
 
 
 def snapshot(args):
@@ -119,13 +268,21 @@ def snapshot(args):
     manifest = {"saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "workspaces": []}
     for w in live_layout():
         entry = {"label": w["label"], "focused": w["focused"], "tabs": []}
-        for t in w["tabs"]:
+        for ti, t in enumerate(w["tabs"], 1):
+            rects = tab_rects(t)
             tab = {"panes": []}
+            tlabel = t.get("label")
+            if tlabel and tlabel != str(ti):
+                tab["label"] = tlabel
             for p in t["panes"]:
                 rec, cargs = pane_session(p, sessions)
-                pane = {"cwd": p["cwd"]}
+                pane_cwd = (rec.get("cwd") if rec and rec.get("cwd") else None) or p["cwd"]
+                pane = {"cwd": pane_cwd}
+                if p["pane_id"] in rects:
+                    pane["rect"] = rects[p["pane_id"]]
                 if rec:
                     pane.update({"session_id": rec["sessionId"], "session_name": rec.get("name"), "args": cargs})
+                    pane.update(session_metadata(rec["sessionId"], pane_cwd))
                 tab["panes"].append(pane)
             entry["tabs"].append(tab)
         manifest["workspaces"].append(entry)
@@ -146,10 +303,8 @@ def snapshot(args):
     os.makedirs(os.path.dirname(MANIFEST), exist_ok=True)
     if lost:
         os.replace(MANIFEST, PREVIOUS)  # sessions are dropping out: keep the last manifest that had them
-    tmp = MANIFEST + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(manifest, f, indent=2)
-    os.replace(tmp, MANIFEST)
+        os.chmod(PREVIOUS, 0o600)
+    write_private_json(MANIFEST, manifest)
     if not args.quiet:
         show(args)
         print("\nsaved %s" % MANIFEST)
@@ -164,15 +319,36 @@ def load_manifest(args=None):
         sys.exit("no manifest at %s; run `herdr-sessions snapshot` first" % path)
 
 
+def format_size(nbytes):
+    if nbytes is None:
+        return None
+    if nbytes >= 1024 * 1024:
+        return "%.1f MB" % (nbytes / (1024 * 1024))
+    return "%.0f KB" % (nbytes / 1024)
+
+
 def show(args):
     path, m = load_manifest(args)
+    if getattr(args, "json", False):
+        print(json.dumps(m, indent=2))
+        return
     print("manifest %s (saved %s)" % (path, m["saved_at"]))
     for w in m["workspaces"]:
         print("%s%s" % (w["label"], "  *" if w.get("focused") else ""))
         for ti, t in enumerate(w["tabs"], 1):
+            tlabel = t.get("label")
+            tname = (" [%s]" % tlabel) if tlabel and tlabel != w["label"] else ""
             for pi, p in enumerate(t["panes"], 1):
-                what = ("claude --resume %s  (%s)" % (p["session_id"][:8], p.get("session_name"))) if p.get("session_id") else "shell"
-                print("  tab %d pane %d  %s" % (ti, pi, what))
+                if p.get("session_id"):
+                    details = [x for x in (p.get("model"), format_size(p.get("transcript_bytes"))) if x]
+                    meta = ("  [%s]" % ", ".join(details)) if details else ""
+                    what = "claude --resume %s  (%s)%s" % (p["session_id"][:8], p.get("session_name"), meta)
+                else:
+                    what = "shell  (%s)" % p["cwd"]
+                missing = "  [missing cwd]" if not os.path.isdir(p["cwd"]) else ""
+                print("  tab %d%s pane %d  %s%s" % (ti, tname, pi, what, missing))
+                if p.get("last_prompt"):
+                    print("    last: %s" % sanitize_terminal_text(p["last_prompt"]))
 
 
 def server_running():
@@ -191,16 +367,155 @@ def find_id(result, key):
     return None
 
 
+def resolve_cwd(cwd, warned=None):
+    """Return cwd if it exists, or fall back to $HOME with a warning for shell panes."""
+    if cwd and os.path.isdir(cwd):
+        return cwd
+    fallback = os.path.expanduser("~")
+    if warned is None or cwd not in warned:
+        if warned is not None:
+            warned.add(cwd)
+        print("  warning: cwd %r does not exist; falling back to %s" % (cwd, fallback), file=sys.stderr)
+    return fallback
+
+
+def build_split_tree(indexed_rects):
+    """Reconstruct a binary guillotine split tree from [(pane_idx, rect), ...].
+
+    Returns either ('leaf', pane_idx) or ('split', direction, ratio, left_tree, right_tree).
+    Returns None if the rects do not admit a clean guillotine partition.
+    """
+    if len(indexed_rects) == 1:
+        return ("leaf", indexed_rects[0][0])
+
+    min_x = min(r["x"] for _, r in indexed_rects)
+    max_x = max(r["x"] + r["width"] for _, r in indexed_rects)
+    min_y = min(r["y"] for _, r in indexed_rects)
+    max_y = max(r["y"] + r["height"] for _, r in indexed_rects)
+    total_w = max_x - min_x
+    total_h = max_y - min_y
+
+    # Try vertical cut (left | right)
+    by_x = sorted(indexed_rects, key=lambda item: (item[1]["x"], item[1]["y"]))
+    left_max_x = by_x[0][1]["x"] + by_x[0][1]["width"]
+    for k in range(1, len(by_x)):
+        if left_max_x <= by_x[k][1]["x"] and total_w > 0:
+            left = build_split_tree(by_x[:k])
+            right = build_split_tree(by_x[k:])
+            if left and right:
+                ratio = max(0.1, min(0.9, (left_max_x - min_x) / total_w))
+                return ("split", "right", round(ratio, 3), left, right)
+        left_max_x = max(left_max_x, by_x[k][1]["x"] + by_x[k][1]["width"])
+
+    # Try horizontal cut (top / bottom)
+    by_y = sorted(indexed_rects, key=lambda item: (item[1]["y"], item[1]["x"]))
+    top_max_y = by_y[0][1]["y"] + by_y[0][1]["height"]
+    for k in range(1, len(by_y)):
+        if top_max_y <= by_y[k][1]["y"] and total_h > 0:
+            top = build_split_tree(by_y[:k])
+            bottom = build_split_tree(by_y[k:])
+            if top and bottom:
+                ratio = max(0.1, min(0.9, (top_max_y - min_y) / total_h))
+                return ("split", "down", round(ratio, 3), top, bottom)
+        top_max_y = max(top_max_y, by_y[k][1]["y"] + by_y[k][1]["height"])
+
+    return None
+
+
+def tree_first_leaf(tree):
+    if tree[0] == "leaf":
+        return tree[1]
+    return tree_first_leaf(tree[3])
+
+
+def split_steps_from_tree(tree):
+    """Flatten a split tree into ordered (target_pane_idx, new_pane_idx, direction, ratio) steps."""
+    if tree[0] == "leaf":
+        return []
+    _, direction, ratio, left, right = tree
+    left_idx = tree_first_leaf(left)
+    right_idx = tree_first_leaf(right)
+    steps = [(left_idx, right_idx, direction, ratio)]
+    steps.extend(split_steps_from_tree(left))
+    steps.extend(split_steps_from_tree(right))
+    return steps
+
+
+def plan_tab_splits(mt, existing_count, fresh_tab=False):
+    """Return (root_idx, [(target_idx, new_idx, direction, ratio), ...]) for missing panes."""
+    panes = mt.get("panes") or []
+    if len(panes) <= existing_count:
+        return 0, []
+    if existing_count == 1 and all("rect" in p for p in panes):
+        tree = build_split_tree(list(enumerate(p["rect"] for p in panes)))
+        if tree is not None:
+            root_idx = tree_first_leaf(tree)
+            if fresh_tab or root_idx == 0:
+                return root_idx, split_steps_from_tree(tree)
+    return 0, [(0, pi, "right", None) for pi in range(existing_count, len(panes))]
+
+
+def normalize_rects(rects):
+    """Scale rects into [0, 1] coordinates relative to their combined bounding box."""
+    if not rects:
+        return []
+    min_x = min(r["x"] for r in rects)
+    min_y = min(r["y"] for r in rects)
+    total_w = max(1, max(r["x"] + r["width"] for r in rects) - min_x)
+    total_h = max(1, max(r["y"] + r["height"] for r in rects) - min_y)
+    return [
+        (
+            (r["x"] - min_x) / total_w,
+            (r["y"] - min_y) / total_h,
+            r["width"] / total_w,
+            r["height"] / total_h,
+        )
+        for r in rects
+    ]
+
+
+def match_panes_by_position(mpanes, live_panes, live_rects):
+    """Map saved pane indices to existing live panes by normalized rect proximity."""
+    if len(live_panes) > 1 and live_rects and all("rect" in p for p in mpanes):
+        saved_norm = normalize_rects([p["rect"] for p in mpanes])
+        live_with_rects = [(li, lp, live_rects[lp["pane_id"]]) for li, lp in enumerate(live_panes) if lp["pane_id"] in live_rects]
+        if len(live_with_rects) == len(live_panes):
+            live_norm = normalize_rects([r for _, _, r in live_with_rects])
+            pairs = []
+            for si, sr in enumerate(saved_norm):
+                for idx, (li, _, _) in enumerate(live_with_rects):
+                    lr = live_norm[idx]
+                    dist = sum(abs(a - b) for a, b in zip(sr, lr))
+                    pairs.append((dist, si, li))
+            pairs.sort()
+            pane_map, used_live = {}, set()
+            for _, si, li in pairs:
+                if si not in pane_map and li not in used_live:
+                    pane_map[si] = live_panes[li]
+                    used_live.add(li)
+            return pane_map
+    return {pi: live_panes[pi] for pi in range(min(len(mpanes), len(live_panes)))}
+
+
 def restore(args):
     _, m = load_manifest(args)
     if not server_running():
         sys.exit("Herdr is not running: open it first (`herdr`), then rerun restore")
     dry = args.dry_run
     started = []
+    warned_cwds = set()
+    initial_layout = live_layout()
+    active_sessions = live_session_ids(initial_layout, registry())
     for mw in m["workspaces"]:
+        tabs = mw.get("tabs") or []
+        if not tabs or not tabs[0].get("panes"):
+            continue
         live = {w["label"]: w for w in live_layout()}
         w = live.get(mw["label"])
-        root_cwd = mw["tabs"][0]["panes"][0]["cwd"]
+        fresh_workspace = w is None
+        first_panes = tabs[0]["panes"]
+        first_root_idx, _ = plan_tab_splits(tabs[0], 1, fresh_tab=True)
+        root_cwd = resolve_cwd(first_panes[first_root_idx]["cwd"], warned_cwds)
         if w is None:
             print("create workspace %s" % mw["label"])
             if not dry:
@@ -210,42 +525,85 @@ def restore(args):
                 if w is None:
                     sys.exit("workspace %s did not appear" % mw["label"])
             else:
-                w = {"workspace_id": "?", "tabs": []}
-        for ti, mt in enumerate(mw["tabs"]):
-            tab_cwd = mt["panes"][0]["cwd"]
+                w = {"workspace_id": "?", "tabs": [{"tab_id": "?", "panes": [{"pane_id": "?", "agent": None}]}]}
+        for ti, mt in enumerate(tabs):
+            mpanes = mt.get("panes") or []
+            if not mpanes:
+                continue
+            fresh_tab = fresh_workspace or ti >= len(w["tabs"])
+            existing_count = 1 if fresh_tab else len(w["tabs"][ti]["panes"])
+            root_idx, steps = plan_tab_splits(mt, existing_count, fresh_tab=fresh_tab)
+            tab_cwd = resolve_cwd(mpanes[root_idx]["cwd"], warned_cwds)
             if ti < len(w["tabs"]):
                 t = w["tabs"][ti]
+                if fresh_workspace and ti == 0 and mt.get("label"):
+                    print("  rename tab 1 to %s in %s" % (mt["label"], mw["label"]))
+                    if not dry:
+                        herdr("tab", "rename", t["tab_id"], mt["label"])
             else:
                 print("  create tab %d in %s" % (ti + 1, mw["label"]))
                 if dry:
-                    t = {"tab_id": "?", "panes": []}
+                    t = {"tab_id": "?", "panes": [{"pane_id": "?", "agent": None}]}
                 else:
-                    herdr("tab", "create", "--workspace", w["workspace_id"], "--cwd", tab_cwd)
+                    targs = ["tab", "create", "--workspace", w["workspace_id"], "--cwd", tab_cwd, "--no-focus"]
+                    if mt.get("label"):
+                        targs.extend(["--label", mt["label"]])
+                    herdr(*targs)
                     w = next(x for x in live_layout() if x["workspace_id"] == w["workspace_id"])
                     t = w["tabs"][ti]
-            for pi, mp in enumerate(mt["panes"]):
-                if pi < len(t["panes"]):
-                    p = t["panes"][pi]
+            if len(t["panes"]) == 1 and fresh_tab:
+                pane_map = {root_idx: t["panes"][0]}
+            elif len(t["panes"]) >= len(mpanes):
+                live_rects = tab_rects(t) if len(t["panes"]) > 1 and t["panes"][0].get("pane_id") != "?" else {}
+                pane_map = match_panes_by_position(mpanes, t["panes"], live_rects)
+            else:
+                pane_map = {pi: t["panes"][pi] for pi in range(len(t["panes"]))}
+            for target_idx, new_idx, direction, ratio in steps:
+                mcwd = resolve_cwd(mpanes[new_idx]["cwd"], warned_cwds)
+                ratio_note = (" (ratio %.2f)" % ratio) if ratio is not None else ""
+                print("  split pane %d %s from pane %d%s in %s tab %d" % (
+                    new_idx + 1, direction, target_idx + 1, ratio_note, mw["label"], ti + 1))
+                if dry:
+                    pane_map[new_idx] = {"pane_id": "?", "agent": None}
                 else:
-                    print("  split pane %d in %s tab %d" % (pi + 1, mw["label"], ti + 1))
-                    if dry:
-                        p = {"pane_id": "?", "agent": None}
-                    else:
-                        herdr("pane", "split", "--pane", t["panes"][0]["pane_id"], "--direction", "right", "--cwd", mp["cwd"])
-                        w = next(x for x in live_layout() if x["workspace_id"] == w["workspace_id"])
-                        t = w["tabs"][ti]
-                        p = t["panes"][pi]
-                if not mp.get("session_id"):
+                    target_pane = pane_map[target_idx]
+                    sargs = ["pane", "split", "--pane", target_pane["pane_id"], "--direction", direction, "--cwd", mcwd, "--no-focus"]
+                    if ratio is not None:
+                        sargs.extend(["--ratio", str(ratio)])
+                    res = herdr(*sargs)
+                    new_pid = find_id(res, "pane_id")
+                    w = next(x for x in live_layout() if x["workspace_id"] == w["workspace_id"])
+                    t = w["tabs"][ti]
+                    pane_map[new_idx] = next(
+                        (x for x in t["panes"] if x["pane_id"] == new_pid),
+                        t["panes"][-1],
+                    )
+            for pi, mp in enumerate(mpanes):
+                sid = mp.get("session_id")
+                if not sid:
+                    continue
+                if sid in active_sessions:
+                    print("  session %s already running, skip (%s)" % (sid[:8], mp.get("session_name")))
+                    continue
+                p = pane_map.get(pi)
+                if p is None:
                     continue
                 if p.get("agent") == "claude":
                     print("  %s already runs claude, skip (%s)" % (p["pane_id"], mp.get("session_name")))
                     continue
-                cmd = "cd %s && claude %s --resume %s" % (
-                    shell_quote(mp["cwd"]), " ".join(mp.get("args") or []), mp["session_id"])
+                mcwd = mp.get("cwd")
+                if not mcwd or not os.path.isdir(mcwd):
+                    print("  warning: skipping resume of %s (%s): cwd %r does not exist" % (
+                        mp.get("session_name") or sid[:8], sid[:8], mcwd), file=sys.stderr)
+                    continue
+                quoted_args = " ".join(shell_quote(a) for a in (mp.get("args") or []))
+                extra = (" " + quoted_args) if quoted_args else ""
+                cmd = "cd %s && claude%s --resume %s" % (shell_quote(mcwd), extra, shell_quote(sid))
                 print("  %s: %s" % (p["pane_id"], cmd))
                 if not dry:
                     herdr("pane", "run", p["pane_id"], cmd)
                     started.append((p["pane_id"], mp.get("session_name")))
+                active_sessions.add(sid)
     for pane_id, name in started:
         res = subprocess.run([HERDR, "agent", "wait", pane_id, "--until", "idle", "--until", "working",
                               "--until", "blocked", "--timeout", "90000"], capture_output=True, text=True)
@@ -296,7 +654,8 @@ def main():
     s = sub.add_parser("snapshot"); s.set_defaults(fn=snapshot)
     s.add_argument("--quiet", action="store_true")
     s.add_argument("--force", action="store_true", help="save even if that drops every saved Claude session")
-    sh = sub.add_parser("show"); sh.add_argument("--previous", action="store_true", help=prev); sh.set_defaults(fn=show)
+    sh = sub.add_parser("show"); sh.add_argument("--previous", action="store_true", help=prev)
+    sh.add_argument("--json", action="store_true", help="print the raw manifest JSON"); sh.set_defaults(fn=show)
     r = sub.add_parser("restore"); r.add_argument("--dry-run", action="store_true"); r.set_defaults(fn=restore)
     r.add_argument("--previous", action="store_true", help=prev)
     sub.add_parser("update").set_defaults(fn=update)
